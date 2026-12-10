@@ -46,12 +46,6 @@ let
           # ./OpenASAR_dont_disable_vulkan.patch
           ./OpenASAR_dont_discard_cli_args.patch
         ];
-        postPatch = (prevAttrs.postPatch or "") + ''
-          substituteInPlace src/cmdSwitches.js \
-            --replace-fail 'libopenh264-2.5.1-linux64.7.so' \
-              'libopenh264-2.7.0-linux64.8.so' \
-            --replace-fail 'EnableDrDc,' ""
-        '';
       });
 
       discord = prev.discord.override {

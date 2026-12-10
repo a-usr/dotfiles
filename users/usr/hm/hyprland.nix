@@ -7,10 +7,25 @@
 }:
 
 let
+  inherit (builtins)
+    isList
+    isAttrs
+    concatLists
+    genList
+    attrValues
+    mapAttrs
+    listToAttrs
+    concatStringsSep
+    concatMap
+    filter
+    ;
+
+  inherit (lib) toList attrsToList;
+
   lastChar =
     str: builtins.substring ((builtins.stringLength str) - 1) (builtins.stringLength str) str;
 
-  luaValue = lib.generators.toLua { };
+  luaValue = lib.generators.toLua { multiline = false; };
   luaInline = lib.generators.mkLuaInline;
 
   #  MY ORIGINAL BINDS
@@ -62,136 +77,230 @@ let
       ];
     };
 
-  mkKeys = v: v // { _type = "keys"; };
+  # mkKeys = v: v // { _type = "keys"; };
 
-  mkBind' =
-    {
-      action,
-      opts ? { },
-    }:
-    {
-      inherit action opts;
-      _type = "bind";
-    };
+  keymap =
+    let
+      mkKey =
+        keys:
+        {
+          action,
+          opts ? { },
+          ...
+        }:
+        {
+          type = "keybind";
+          inherit action opts;
+          keys = if isList keys then keys else [ keys ];
+        };
 
-  mkBind = action: mkBind' { inherit action; };
-
-  mkExec = cmd: "hl.dsp.exec_cmd(${luaValue cmd})";
-
-  mkBindli =
-    action:
-    mkBind' {
-      inherit action;
-      opts = {
-        locked = true;
-        ignore_mods = true;
-      };
-    };
-
-  mkBindm =
-    action:
-    mkBind' {
-      inherit action;
-      opts = {
-        mouse = true;
-      };
-    };
-
-  binds = {
-    SUPER = mkKeys {
-      SHIFT = mkKeys {
-        Left = mkBind "hy3.move_window(\"l\")";
-        Right = mkBind "hy3.move_window(\"r\")";
-        Up = mkBind "hy3.move_window(\"u\")";
-        Down = mkBind "hy3.move_window(\"d\")";
-        X = mkBind "hy3.make_group(\"v\")";
-
-        S = mkBind (mkExec "grim -g \"$(slurp)\" - | tee >(stash store) >(satty -f -)");
-        C = mkBind (
-          mkExec "kitten panel --lines=20 --columns=100 --layer=overlay --edge=center-sized --focus-policy=on-demand -- stash list"
+      mkKeys =
+        mappings:
+        concatLists (
+          attrValues (
+            mapAttrs (
+              key: binding:
+              if isList binding then
+                map (
+                  { type, ... }@mapping:
+                  mapping
+                  // (
+                    if type == "keybind" then
+                      {
+                        keys = [ key ] ++ mapping.keys;
+                      }
+                    else
+                      { }
+                  )
+                ) binding
+              else
+                assert isAttrs binding;
+                [
+                  (mkKey key binding)
+                ]
+            ) mappings
+          )
         );
+
+      mkKeymap' =
+        mappings:
+        let
+          filterT = type: m: m.type == type;
+          fkeybinds = filterT "keybind";
+          fsubmaps = filterT "submap";
+
+          submaps' = map (submap: {
+            inherit (submap) name;
+            value = mkKeymap' submap.mapping;
+          }) (filter fsubmaps mappings);
+
+          extra = builtins.foldl' (
+            acc:
+            { name, value }:
+            acc
+            // {
+              "${name}" = (acc."${name}" or [ ]) ++ [ value ];
+            }
+          ) { } (concatMap (sm: filter ({ name, ... }: name != "binds") (attrsToList sm.value)) submaps');
+        in
+        extra
+        // {
+          binds = map (b: mkLuaBind (removeAttrs b [ "type" ])) (filter fkeybinds mappings);
+          submaps = listToAttrs (
+            map ({ name, value }: {
+              inherit name;
+              value.binds = value.binds;
+            }) submaps'
+          );
+        };
+
+      mkKeymap = mappings: mkKeymap' (mkKeys mappings);
+
+      hBind =
+        action:
+        if isAttrs action then
+          action
+        else
+          {
+            inherit action;
+            opts = { };
+          };
+      hCall =
+        fn:
+        hBind "${fn}()"
+        // {
+          __functor =
+            self: args:
+            let
+              compArgs = concatStringsSep ", " (toList args);
+            in
+            hBind "${fn}(${compArgs})";
+
+        };
+
+      hCallv =
+        fn:
+        let
+          base = hCall fn;
+        in
+        base
+        // {
+          __functor = self: args: base (map luaValue (toList args));
+        };
+
+      hDsp = dsp: hCallv "hl.dsp.${dsp}";
+
+      hExec = hDsp "exec_cmd";
+
+      hSubmap = hDsp "submap";
+
+      hBindli =
+        action:
+        hBind action
+        // {
+          opts = {
+            locked = true;
+            ignore_mods = true;
+          };
+        };
+
+      hBindm =
+        action:
+        hBind action
+        // {
+          opts = {
+            mouse = true;
+          };
+        };
+
+      mkSubmap = name: submap: [
+        (mkKey [ ] (hSubmap name))
+        {
+          type = "submap";
+          mapping = submap;
+          inherit name;
+        }
+      ];
+
+      genVariants =
+        variants: gen:
+        let
+          get = builtins.elemAt variants;
+          len = builtins.length variants;
+        in
+        concatLists (genList (i: gen (get i)) len);
+
+      super_generated = genVariants [ false true ] (
+        isShift:
+        let
+          wsKeys = genList (
+            x:
+            let
+              ws = toString (x + 1);
+              dsp = if isShift then "window.move" else "focus";
+            in
+            mkKey (lastChar ws) (hDsp "${dsp}" { workspace = ws; })
+
+          ) 10;
+
+          keys =
+            (
+              let
+                move = if isShift then "window" else "focus";
+              in
+              mkKeys {
+                Left = hCallv "hy3.move_${move}" "l";
+                Right = hCallv "hy3.move_${move}" "r";
+                Up = hCallv "hy3.move_${move}" "u";
+                Down = hCallv "hy3.move_${move}" "d";
+                X = hCallv "hy3.make_group" (if isShift then "v" else "h");
+              }
+            )
+            ++ wsKeys;
+        in
+        if isShift then mkKeys { SHIFT = keys; } else keys
+      );
+    in
+    mkKeymap {
+      SUPER =
+        (mkKeys {
+          SHIFT = mkKeys {
+            S = hExec "grim -g \"$(slurp)\" - | tee >(stash store) >(satty -f -)";
+            C = hExec [
+              "kitten panel --lines=20 --columns=100 --layer=overlay --edge=center-sized --focus-policy=on-demand -- stash list"
+              { stay_focused = true; }
+            ];
+          };
+
+          J = hDsp "window.float" {
+            action = "toggle";
+          };
+          K = hDsp "window.fullscreen" { action = "toggle"; };
+
+          F = hExec userConfig.programs.browser.pname;
+          T = hExec userConfig.programs.terminal.pname;
+          M = hDsp "exit";
+          Q = hDsp "window.close";
+          L = hExec "noctalia msg session lock";
+          ESCAPE = hExec "noctalia msg panel-toggle session";
+
+          "mouse:274" = hBindm (hDsp "window.drag");
+          "mouse:272" = hBindm (hDsp "window.resize");
+        })
+        ++ super_generated;
+
+      ALT = mkKeys {
+        SPACE = (hExec "noctalia msg panel-toggle launcher");
       };
-      Left = mkBind "hy3.move_focus(\"l\")";
-      Right = mkBind "hy3.move_focus(\"r\")";
-      Up = mkBind "hy3.move_focus(\"u\")";
-      Down = mkBind "hy3.move_focus(\"d\")";
-      X = mkBind "hy3.make_group(\"h\")";
 
-      J = mkBind "hl.dsp.window.float(${luaValue { action = "toggle"; }})";
-      K = mkBind "hl.dsp.window.fullscreen(${luaValue { action = "toggle"; }})";
+      "code:122" = hBindli (hExec "pamixer -d 5");
+      "code:123" = hBindli (hExec "pamixer -i 5");
+      "code:173" = hBindli (hExec "playerctl previous");
+      "code:171" = hBindli (hExec "playerctl next");
+      "code:172" = hBindli (hExec "playerctl play-pause");
+      F1 = (hDsp "workspace.toggle_special" "E");
 
-      F = mkBind (mkExec userConfig.programs.browser.pname);
-      T = mkBind (mkExec userConfig.programs.terminal.pname);
-      M = mkBind "hl.dsp.exit()";
-      Q = mkBind "hl.dsp.window.close()";
-      L = mkBind (mkExec "noctalia msg session lock");
-      ESCAPE = mkBind (mkExec "noctalia msg panel-toggle session");
-
-      "mouse:274" = mkBindm "hl.dsp.window.drag()";
-      "mouse:272" = mkBindm "hl.dsp.window.resize()";
     };
-    ALT = mkKeys {
-      SPACE = mkBind (mkExec "noctalia msg panel-toggle launcher");
-    };
-
-    "code:122" = mkBindli (mkExec "pamixer -d 5");
-    "code:123" = mkBindli (mkExec "pamixer -i 5");
-    "code:173" = mkBindli (mkExec "playerctl previous");
-    "code:171" = mkBindli (mkExec "playerctl next");
-    "code:172" = mkBindli (mkExec "playerctl play-pause");
-    F1 = mkBind "hl.dsp.workspace.toggle_special(\"E\")";
-
-  };
-
-  processKeys =
-    value:
-    builtins.concatLists (
-      builtins.attrValues (
-        builtins.mapAttrs (
-          key: keysValue:
-          if keysValue._type == "keys" then
-            map (
-              {
-                keys,
-                action,
-                opts,
-              }:
-              {
-                inherit action opts;
-                keys = [ key ] ++ keys;
-              }
-            ) (processKeys keysValue)
-          else
-            assert keysValue._type == "bind";
-            [
-              {
-                keys = [ key ];
-                inherit (keysValue) action opts;
-              }
-            ]
-        ) (removeAttrs value [ "_type" ])
-      )
-    );
-  processedBinds = map mkLuaBind (processKeys binds);
-  generatedBinds = builtins.concatLists (
-    builtins.genList (x: [
-      (mkLuaBind {
-        keys = [
-          "SUPER"
-          "${lastChar (toString (x + 1))}"
-        ];
-        action = "hl.dsp.focus({workspace = ${toString (x + 1)}})";
-      })
-      (mkLuaBind {
-        keys = [
-          "SUPER"
-          "SHIFT"
-          "${lastChar (toString (x + 1))}"
-        ];
-        action = "hl.dsp.window.move({workspace = ${toString (x + 1)}})";
-      })
-    ]) 10
-  );
 
   animate =
     leaf: speed: animation:
@@ -219,11 +328,13 @@ in
 
     configType = "lua";
 
+    submaps = mapAttrs (_: v: { settings = v; }) keymap.submaps;
+
     settings = {
       hy3 = {
         _var = luaInline "hl.plugin.hy3";
       };
-      bind = processedBinds ++ generatedBinds;
+      bind = keymap.binds;
 
       on = {
         _args = [
@@ -231,10 +342,10 @@ in
           (luaInline ''
             function()
             ${lib.concatMapStrings (command: "  hl.exec_cmd(${luaValue command})\n") [
-              "stash watch"
+              "stash watch --persist"
               "hyprpaper"
               "noctalia --daemon"
-              "wl-clip-persist -c both"
+              # "wl-clip-persist -c both"
             ]}
             end
           '')
@@ -257,6 +368,12 @@ in
         {
           match.class = "discord";
           workspace = "special:E silent";
+        }
+        {
+          match.title = "Little Zen";
+          float = true;
+          fullscreen = false;
+          maximize = false;
         }
       ];
 
@@ -285,6 +402,7 @@ in
           accel_profile = "flat";
         };
         debug.disable_logs = false;
+        render.cm_auto_hdr = 0;
       };
 
       curve = {
@@ -322,7 +440,7 @@ in
         })
       ];
 
-      env =
+      env = builtins.attrValues (
         builtins.mapAttrs
           (k: v: {
             _args = [
@@ -335,7 +453,8 @@ in
             XDG_CONFIG_HOME = "/home/usr/.config/";
             ELECTRON_OZONE_PLATFORM_HINT = "auto";
             NIXOS_OZONE_WL = "1";
-          };
+          }
+      );
 
       monitor = {
         output = "Unknown-1";
